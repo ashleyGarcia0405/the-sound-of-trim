@@ -1,0 +1,449 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Sailboat Sound Instrument</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <style>
+    body {
+      font-family: Arial, sans-serif;
+      max-width: 950px;
+      margin: 40px auto;
+      padding: 0 20px;
+      background: #f6f8fb;
+      color: #111;
+    }
+    h1 { margin-bottom: 8px; }
+    p { line-height: 1.45; }
+    button {
+      font-size: 16px;
+      padding: 10px 16px;
+      margin-right: 10px;
+      margin-bottom: 12px;
+      cursor: pointer;
+    }
+    .status {
+      margin: 12px 0 18px;
+      font-weight: bold;
+    }
+    .panel {
+      background: white;
+      border-radius: 14px;
+      padding: 18px;
+      box-shadow: 0 1px 8px rgba(0,0,0,0.08);
+      margin-top: 18px;
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: 160px 1fr 90px;
+      gap: 10px;
+      align-items: center;
+      margin-top: 14px;
+    }
+    .bar-wrap {
+      background: #ddd;
+      height: 20px;
+      border-radius: 999px;
+      overflow: hidden;
+    }
+    .bar {
+      height: 100%;
+      width: 0%;
+      background: #333;
+      transition: width 0.05s linear;
+    }
+    .small { font-family: monospace; }
+    .mode { font-size: 18px; margin-top: 8px; }
+    .combo-row { margin: 6px 0; font-family: monospace; }
+  </style>
+</head>
+<body>
+  <h1>Sailboat Sound Instrument</h1>
+  <p>
+    Click <strong>Resume Audio</strong>, then <strong>Connect</strong>, choose your ESP32, and touch the pads.
+  </p>
+  <p class="small">
+    Expected serial format: main,boom,mast,hull,stern,mode,cMainMast,cMainBoom,cHullStern,cBoomMast
+  </p>
+
+  <button id="resumeBtn">Resume Audio</button>
+  <button id="connectBtn">Connect</button>
+
+  <div class="status" id="status">Status: not connected</div>
+  <div class="status" id="audioStatus">Audio: not started</div>
+
+  <div class="panel">
+    <div class="mode" id="modeLabel">Mode: --</div>
+
+    <div class="grid">
+      <div>Main sail</div>
+      <div class="bar-wrap"><div class="bar" id="bar-main"></div></div>
+      <div class="small" id="val-main">0.000</div>
+
+      <div>Boom</div>
+      <div class="bar-wrap"><div class="bar" id="bar-boom"></div></div>
+      <div class="small" id="val-boom">0.000</div>
+
+      <div>Mast</div>
+      <div class="bar-wrap"><div class="bar" id="bar-mast"></div></div>
+      <div class="small" id="val-mast">0.000</div>
+
+      <div>Hull</div>
+      <div class="bar-wrap"><div class="bar" id="bar-hull"></div></div>
+      <div class="small" id="val-hull">0.000</div>
+
+      <div>Stern</div>
+      <div class="bar-wrap"><div class="bar" id="bar-stern"></div></div>
+      <div class="small" id="val-stern">0.000</div>
+    </div>
+  </div>
+
+  <div class="panel">
+    <div><strong>Combos</strong></div>
+    <div class="combo-row" id="combo-mainmast">main+mast: 0</div>
+    <div class="combo-row" id="combo-mainboom">main+boom: 0</div>
+    <div class="combo-row" id="combo-hullstern">hull+stern: 0</div>
+    <div class="combo-row" id="combo-boommast">boom+mast: 0</div>
+  </div>
+
+  <script>
+    let port;
+    let reader;
+    let audioCtx;
+    let audioStarted = false;
+
+    let masterGain, dryGain, reverbConvolver, reverbWetGain;
+
+    let sailNoiseNode, sailNoiseGain, sailFilter;
+    let sailFlutterLFO, sailFlutterDepth;
+
+    let ropeNoiseNode, ropeNoiseGain, ropeFilter;
+    let ropePulseLFO, ropePulseDepth;
+
+    let mastOsc, mastGain, mastFilter;
+    let mastNoiseNode, mastNoiseGain, mastNoiseFilter;
+
+    let hullNoiseNode, hullNoiseGain, hullFilter;
+    let sternNoiseNode, sternNoiseGain, sternFilter;
+
+    function setStatus(msg) {
+      document.getElementById("status").textContent = "Status: " + msg;
+    }
+
+    function setAudioStatus(msg) {
+      document.getElementById("audioStatus").textContent = "Audio: " + msg;
+    }
+
+    function setBar(name, value) {
+      const pct = Math.max(0, Math.min(100, value * 100));
+      document.getElementById(`bar-${name}`).style.width = pct + "%";
+      document.getElementById(`val-${name}`).textContent = value.toFixed(3);
+    }
+
+    function setCombo(id, val) {
+      document.getElementById(id).textContent =
+        document.getElementById(id).textContent.split(":")[0] + ": " + val;
+    }
+
+    function makeNoiseBuffer(ctx, seconds = 2) {
+      const sampleRate = ctx.sampleRate;
+      const length = sampleRate * seconds;
+      const buffer = ctx.createBuffer(1, length, sampleRate);
+      const data = buffer.getChannelData(0);
+      for (let i = 0; i < length; i++) {
+        data[i] = Math.random() * 2 - 1;
+      }
+      return buffer;
+    }
+
+    function makeNoiseSource(ctx) {
+      const src = ctx.createBufferSource();
+      src.buffer = makeNoiseBuffer(ctx, 2);
+      src.loop = true;
+      return src;
+    }
+
+    function makeImpulseResponse(ctx, duration = 1.5, decay = 2.0) {
+      const rate = ctx.sampleRate;
+      const length = rate * duration;
+      const impulse = ctx.createBuffer(2, length, rate);
+
+      for (let ch = 0; ch < 2; ch++) {
+        const data = impulse.getChannelData(ch);
+        for (let i = 0; i < length; i++) {
+          const t = i / length;
+          data[i] = (Math.random() * 2 - 1) * Math.pow(1 - t, decay);
+        }
+      }
+      return impulse;
+    }
+
+    async function initAudio() {
+      if (audioStarted) return;
+
+      audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+
+      masterGain = audioCtx.createGain();
+      masterGain.gain.value = 0.18;
+
+      dryGain = audioCtx.createGain();
+      dryGain.gain.value = 1.0;
+
+      reverbConvolver = audioCtx.createConvolver();
+      reverbConvolver.buffer = makeImpulseResponse(audioCtx, 1.8, 2.5);
+
+      reverbWetGain = audioCtx.createGain();
+      reverbWetGain.gain.value = 0.08;
+
+      // Main sail: sail flutter / luffing
+      sailNoiseNode = makeNoiseSource(audioCtx);
+      sailFilter = audioCtx.createBiquadFilter();
+      sailFilter.type = "bandpass";
+      sailFilter.frequency.value = 1400;
+      sailFilter.Q.value = 4.5;
+      sailNoiseGain = audioCtx.createGain();
+      sailNoiseGain.gain.value = 0.0;
+
+      sailFlutterLFO = audioCtx.createOscillator();
+      sailFlutterLFO.type = "triangle";
+      sailFlutterLFO.frequency.value = 5.0;
+      sailFlutterDepth = audioCtx.createGain();
+      sailFlutterDepth.gain.value = 0.0;
+
+      // Boom: rope / trim
+      ropeNoiseNode = makeNoiseSource(audioCtx);
+      ropeFilter = audioCtx.createBiquadFilter();
+      ropeFilter.type = "bandpass";
+      ropeFilter.frequency.value = 700;
+      ropeFilter.Q.value = 6.0;
+      ropeNoiseGain = audioCtx.createGain();
+      ropeNoiseGain.gain.value = 0.0;
+
+      ropePulseLFO = audioCtx.createOscillator();
+      ropePulseLFO.type = "square";
+      ropePulseLFO.frequency.value = 6.0;
+      ropePulseDepth = audioCtx.createGain();
+      ropePulseDepth.gain.value = 0.0;
+
+      // Mast: wind whistle in ears
+      mastOsc = audioCtx.createOscillator();
+      mastOsc.type = "sine";
+      mastOsc.frequency.value = 900;
+      mastGain = audioCtx.createGain();
+      mastGain.gain.value = 0.0;
+
+      mastFilter = audioCtx.createBiquadFilter();
+      mastFilter.type = "bandpass";
+      mastFilter.frequency.value = 1200;
+      mastFilter.Q.value = 8.0;
+
+      mastNoiseNode = makeNoiseSource(audioCtx);
+      mastNoiseFilter = audioCtx.createBiquadFilter();
+      mastNoiseFilter.type = "highpass";
+      mastNoiseFilter.frequency.value = 1800;
+      mastNoiseFilter.Q.value = 0.7;
+      mastNoiseGain = audioCtx.createGain();
+      mastNoiseGain.gain.value = 0.0;
+
+      // Hull: water against side
+      hullNoiseNode = makeNoiseSource(audioCtx);
+      hullFilter = audioCtx.createBiquadFilter();
+      hullFilter.type = "lowpass";
+      hullFilter.frequency.value = 450;
+      hullFilter.Q.value = 0.8;
+      hullNoiseGain = audioCtx.createGain();
+      hullNoiseGain.gain.value = 0.0;
+
+      // Stern: wake / turbulence
+      sternNoiseNode = makeNoiseSource(audioCtx);
+      sternFilter = audioCtx.createBiquadFilter();
+      sternFilter.type = "bandpass";
+      sternFilter.frequency.value = 280;
+      sternFilter.Q.value = 1.2;
+      sternNoiseGain = audioCtx.createGain();
+      sternNoiseGain.gain.value = 0.0;
+
+      // Routing
+      sailNoiseNode.connect(sailFilter).connect(sailNoiseGain).connect(dryGain);
+      sailFlutterLFO.connect(sailFlutterDepth).connect(sailNoiseGain.gain);
+
+      ropeNoiseNode.connect(ropeFilter).connect(ropeNoiseGain).connect(dryGain);
+      ropePulseLFO.connect(ropePulseDepth).connect(ropeNoiseGain.gain);
+
+      mastOsc.connect(mastFilter).connect(mastGain).connect(dryGain);
+      mastNoiseNode.connect(mastNoiseFilter).connect(mastNoiseGain).connect(dryGain);
+
+      hullNoiseNode.connect(hullFilter).connect(hullNoiseGain).connect(dryGain);
+      sternNoiseNode.connect(sternFilter).connect(sternNoiseGain).connect(dryGain);
+
+      dryGain.connect(masterGain);
+      dryGain.connect(reverbConvolver);
+      reverbConvolver.connect(reverbWetGain).connect(masterGain);
+
+      masterGain.connect(audioCtx.destination);
+
+      sailNoiseNode.start();
+      sailFlutterLFO.start();
+      ropeNoiseNode.start();
+      ropePulseLFO.start();
+      mastOsc.start();
+      mastNoiseNode.start();
+      hullNoiseNode.start();
+      sternNoiseNode.start();
+
+      audioStarted = true;
+      setAudioStatus("started");
+    }
+
+    async function resumeAudio() {
+      await initAudio();
+      if (audioCtx.state !== "running") {
+        await audioCtx.resume();
+      }
+      setAudioStatus(audioCtx.state);
+    }
+
+    function smoothParam(param, value, timeConstant = 0.04) {
+      param.setTargetAtTime(value, audioCtx.currentTime, timeConstant);
+    }
+
+    function updateSound(data) {
+      const {
+        main, boom, mast, hull, stern, mode,
+        cMainMast, cMainBoom, cHullStern, cBoomMast
+      } = data;
+
+      document.getElementById("modeLabel").textContent =
+        "Mode: " + (mode === 0 ? "Steady Sail" : "Heavy Air");
+
+      setBar("main", main);
+      setBar("boom", boom);
+      setBar("mast", mast);
+      setBar("hull", hull);
+      setBar("stern", stern);
+
+      setCombo("combo-mainmast", cMainMast);
+      setCombo("combo-mainboom", cMainBoom);
+      setCombo("combo-hullstern", cHullStern);
+      setCombo("combo-boommast", cBoomMast);
+
+      const storm = mode === 1 ? 1.0 : 0.0;
+
+      // Main sail: flapping sail / luffing
+      const sailBase = main * (0.02 + 0.02 * storm);
+      const sailFlutterAmount = main * (0.05 + 0.08 * storm) + cMainBoom * 0.04;
+      const sailFlutterRate = 3.5 + main * 9 + cMainBoom * 2;
+
+      smoothParam(sailFilter.frequency, 900 + main * 1800 + cMainMast * 300);
+      smoothParam(sailNoiseGain.gain, sailBase);
+      smoothParam(sailFlutterDepth.gain, sailFlutterAmount);
+      smoothParam(sailFlutterLFO.frequency, sailFlutterRate);
+
+      // Boom: rope trim / line tension
+      const ropeBase = boom * (0.01 + 0.03 * storm);
+      const ropePulseAmount = boom * (0.03 + 0.09 * storm) + cMainBoom * 0.05 + cBoomMast * 0.04;
+      const ropeRate = 4 + boom * 12;
+
+      smoothParam(ropeFilter.frequency, 500 + boom * 1400);
+      smoothParam(ropeNoiseGain.gain, ropeBase);
+      smoothParam(ropePulseDepth.gain, ropePulseAmount);
+      smoothParam(ropePulseLFO.frequency, ropeRate);
+
+      // Mast: wind whistle in ears
+      const mastToneLevel = mast * (0.015 + 0.05 * storm) + cMainMast * 0.03;
+      const mastAirLevel  = mast * (0.015 + 0.03 * storm) + cBoomMast * 0.02;
+
+      smoothParam(mastOsc.frequency, 700 + mast * 900 + cMainMast * 120);
+      smoothParam(mastFilter.frequency, 900 + mast * 1200);
+      smoothParam(mastGain.gain, mastToneLevel);
+      smoothParam(mastNoiseGain.gain, mastAirLevel);
+      smoothParam(mastNoiseFilter.frequency, 1500 + mast * 2500);
+
+      // Hull: body of water contact
+      smoothParam(hullNoiseGain.gain, hull * (0.08 + 0.08 * storm) + cHullStern * 0.04);
+      smoothParam(hullFilter.frequency, 180 + hull * 900);
+
+      // Stern: wake / trailing turbulence
+      smoothParam(sternNoiseGain.gain, stern * (0.05 + 0.10 * storm) + cHullStern * 0.07);
+      smoothParam(sternFilter.frequency, 180 + stern * 800);
+
+      // Reverb / master shape
+      const wet = 0.04 + hull * 0.05 + stern * 0.05 + storm * 0.05 + cHullStern * 0.04;
+      smoothParam(reverbWetGain.gain, wet);
+      smoothParam(masterGain.gain, 0.14 + cMainMast * 0.03 + storm * 0.04);
+    }
+
+    function parseCSVLine(line) {
+      const parts = line.split(",");
+      if (parts.length !== 10) return null;
+
+      const nums = parts.map(v => Number(v.trim()));
+      if (nums.some(v => Number.isNaN(v))) return null;
+
+      return {
+        main: nums[0],
+        boom: nums[1],
+        mast: nums[2],
+        hull: nums[3],
+        stern: nums[4],
+        mode: nums[5],
+        cMainMast: nums[6],
+        cMainBoom: nums[7],
+        cHullStern: nums[8],
+        cBoomMast: nums[9],
+      };
+    }
+
+    async function connectSerial() {
+      await resumeAudio();
+
+      port = await navigator.serial.requestPort();
+      await port.open({ baudRate: 115200 });
+      setStatus("connected");
+
+      const decoder = new TextDecoderStream();
+      port.readable.pipeTo(decoder.writable);
+      reader = decoder.readable.getReader();
+
+      let buffer = "";
+
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += value;
+
+        const lines = buffer.split("\n");
+        buffer = lines.pop();
+
+        for (let line of lines) {
+          line = line.trim();
+          if (!line) continue;
+          if (line === "CALIBRATING" || line === "BASELINES" || line === "READY") continue;
+          if (line.includes("=")) continue;
+
+          const parsed = parseCSVLine(line);
+          if (parsed) updateSound(parsed);
+        }
+      }
+    }
+
+    document.getElementById("resumeBtn").addEventListener("click", async () => {
+      try {
+        await resumeAudio();
+      } catch (err) {
+        console.error(err);
+        setAudioStatus("error: " + err.message);
+      }
+    });
+
+    document.getElementById("connectBtn").addEventListener("click", async () => {
+      try {
+        await connectSerial();
+      } catch (err) {
+        console.error(err);
+        setStatus("error: " + err.message);
+      }
+    });
+  </script>
+</body>
+</html>
